@@ -26,15 +26,28 @@ pub fn inspect_head(draft: &Directory, target: &ModelDefinition) -> Result<Head,
     m.ignore("full_attention_interval");
     m.ignore("attention.recurrent_layers");
     m.ignore("attention.indexer.top_k");
+    let extra_loop_blocks = match &target.decoder.residual {
+        ResidualForm::HyperConnections(hc) => hc
+            .loop_core
+            .as_ref()
+            .map_or(0, |loop_core| loop_core.extra_loop_blocks()),
+        _ => 0,
+    };
+    let physical_layers = target
+        .decoder
+        .blocks
+        .len()
+        .checked_sub(extra_loop_blocks)
+        .ok_or_else(|| Error::mismatch("target decoder has fewer blocks than loop extra blocks"))?;
     if m.integer("nextn_predict_layers")? != 1
-        || m.integer("block_count")? != target.decoder.blocks.len() as u64 + 1
+        || m.integer("block_count")? != physical_layers as u64 + 1
         || m.optional_flag("nextn_shared_target_tensors")? != Some(true)
     {
         return Err(Error::mismatch(
             "prediction package must contain one head sharing its target's token tables",
         ));
     }
-    let prefix = format!("blk.{}.", target.decoder.blocks.len());
+    let prefix = format!("blk.{physical_layers}.");
     let mut tensors = Tensors::new(&m)?;
     let head = prediction_head(&m, target, HeadComponent::Draft, &mut |name, shape| {
         Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)

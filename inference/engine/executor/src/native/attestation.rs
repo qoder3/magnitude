@@ -58,6 +58,9 @@ pub(crate) struct AttestedTarget {
     pub taps: Option<TapKernels>,
     /// The per-layer entry, when the model has per-layer inputs.
     pub per_layer: Option<PerLayerEntryKernels>,
+    /// Pre-folded looped hyper-connection transition kernels, when the decoder
+    /// declares `HyperConnections::loop_core`.
+    pub hc_loop: Option<super::HcLoopKernels>,
     /// The tuned `attention_rel_bias` kernel for `ResidualForm::BlockAttention`
     /// decoders (`PreparedBlockAttnRes`).
     pub attention_rel_bias: Option<NativeKernel<magnitude_kernels::attention_rel_bias::Entry>>,
@@ -1004,6 +1007,10 @@ impl AttestedPrograms {
             definition.decoder.residual,
             magnitude_family_contracts::ResidualForm::BlockAttention { .. }
         );
+        let has_hc_loop = matches!(
+            &definition.decoder.residual,
+            magnitude_family_contracts::ResidualForm::HyperConnections(hc) if hc.loop_core.is_some()
+        );
         let report = Self::qualification_report(topology, is_block_attn_res);
         let target_plan = topology.target();
         check_rotary_divisors(load, tuning)?;
@@ -1214,6 +1221,17 @@ impl AttestedPrograms {
                         .ok_or_else(|| missing("per_layer_entry_stages", binding))
                 })
                 .transpose()?,
+            hc_loop: if has_hc_loop {
+                Some(
+                    prepared
+                        .target
+                        .hc_loop
+                        .clone()
+                        .ok_or_else(|| missing("hc_loop_stages", "hc_loop"))?,
+                )
+            } else {
+                None
+            },
             attention_rel_bias: if is_block_attn_res
                 && target_plan
                     .blocks()

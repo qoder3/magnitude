@@ -494,6 +494,36 @@ pub(crate) fn decoder_weights(decoder: &Decoder) -> Vec<(WeightRole, &WeightDesc
             },
         );
     }
+    if let ResidualForm::HyperConnections(hc) = &decoder.residual {
+        if let Some(loop_core) = &hc.loop_core {
+            for (pass, entry) in loop_core.entries.iter().enumerate() {
+                let scope = WeightScope::TargetLoopEntry(pass as u32);
+                weights.extend([
+                    (role(scope, WeightKind::HcLoopEntryNormS), &entry.norm_s),
+                    (role(scope, WeightKind::HcLoopEntryNormA), &entry.norm_a),
+                    (role(scope, WeightKind::HcLoopEntryA), &entry.entry_a),
+                    (role(scope, WeightKind::HcLoopEntryB), &entry.entry_b),
+                    (role(scope, WeightKind::HcLoopEntryGs), &entry.gs_eff),
+                    (role(scope, WeightKind::HcLoopEntryGm), &entry.gm_eff),
+                ]);
+            }
+            for (pass, pass_mixers) in loop_core.mixers.iter().enumerate() {
+                for (step, mixer) in pass_mixers.iter().enumerate() {
+                    let scope = WeightScope::TargetLoopMixer {
+                        pass: pass as u32,
+                        step: step as u32,
+                    };
+                    weights.extend([
+                        (role(scope, WeightKind::HcLoopMixerNorm), &mixer.norm),
+                        (role(scope, WeightKind::HcLoopMixerA), &mixer.mix_a),
+                        (role(scope, WeightKind::HcLoopMixerB), &mixer.mix_b),
+                        (role(scope, WeightKind::HcLoopMixerG), &mixer.g_eff),
+                        (role(scope, WeightKind::HcLoopMixerDk), &mixer.dk_eff),
+                    ]);
+                }
+            }
+        }
+    }
     weights
 }
 
@@ -1010,6 +1040,18 @@ pub(crate) fn is_fixed_dense_role(kind: WeightKind) -> bool {
             | WeightKind::HyperConnectionFunction
             | WeightKind::HyperConnectionBase
             | WeightKind::HyperConnectionScale
+            // Pre-folded looped hyper-connection entry and cross-pass mixer weights (F32).
+            | WeightKind::HcLoopEntryNormS
+            | WeightKind::HcLoopEntryNormA
+            | WeightKind::HcLoopEntryA
+            | WeightKind::HcLoopEntryB
+            | WeightKind::HcLoopEntryGs
+            | WeightKind::HcLoopEntryGm
+            | WeightKind::HcLoopMixerNorm
+            | WeightKind::HcLoopMixerA
+            | WeightKind::HcLoopMixerB
+            | WeightKind::HcLoopMixerG
+            | WeightKind::HcLoopMixerDk
             // `vision_attention` reads its head norms in F32, `vision_pool`
             // reads LayerScale gammas in F32, and `vision_clamp` and
             // `vision_linear` a clippable linear's bounds.

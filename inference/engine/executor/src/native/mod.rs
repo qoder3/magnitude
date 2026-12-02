@@ -50,7 +50,7 @@ pub(crate) use target::{
     CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
     SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
     MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
-    StreamsKernels,
+    StreamsKernels, HcLoopKernels,
     SublayerOutput, TableConversion,
     TapKernels,
 };

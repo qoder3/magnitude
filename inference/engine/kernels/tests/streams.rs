@@ -1696,3 +1696,163 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
     );
     assert_eq!(q2g64_spec.param("PACK"), Some(1), "routed_experts q2g64 retains PACK=1");
 }
+
+/// `hc_loop_entry` and `hc_loop_mixer` on Metal and CPU against exact F64
+/// reference formulas across decode (`M=1, 2`) and prefill (`M=5`) rows,
+/// including full `Qwen3.8-Flash-Next` dimensions (`H=2560, S=4, R=128`).
+#[test]
+fn native_hc_loop_entry_and_mixer_match_reference() {
+    let eps = 1e-6f32;
+    for &(h, s, r, rows_list) in &[
+        (64usize, 4usize, 16usize, &[1usize, 2, 5][..]),
+        (2560usize, 4usize, 128usize, &[1usize, 2][..]),
+    ] {
+        let d = s * h;
+        let norm_s = pattern(d, 301, 1.5);
+        let norm_a = pattern(d, 307, 1.5);
+        let entry_a = pattern(r * 2 * d, 311, 0.08);
+        let entry_b = pattern(d * r, 313, 0.08);
+        let gs_eff = pattern(d, 317, 0.05);
+        let gm_eff = pattern(d, 331, 0.05);
+
+        let mix_norm = pattern(d, 337, 1.5);
+        let mix_a = pattern(r * d, 347, 0.08);
+        let mix_b = pattern(d * r, 349, 0.08);
+        let g_eff = pattern(d, 353, 0.05);
+        let dk_eff = pattern(d, 359, 0.05);
+
+        for &rows in rows_list {
+            let anchor = pattern(rows * d, 367 + rows as u32, 2.0);
+            let s_prev = pattern(rows * d, 373 + rows as u32, 2.0);
+            let x_in = pattern(rows * d, 379 + rows as u32, 2.0);
+
+            // Exact F64 reference for hc_loop_entry
+            let mut expected_entry = vec![0.0f64; rows * d];
+            for row in 0..rows {
+                let mut ns = vec![0.0f64; d];
+                let mut na = vec![0.0f64; d];
+                let mut rms_a = vec![0.0f64; s];
+                for st in 0..s {
+                    let base = row * d + st * h;
+                    let sq_s: f64 = (0..h).map(|c| f64::from(s_prev[base + c]).powi(2)).sum();
+                    let sq_a: f64 = (0..h).map(|c| f64::from(anchor[base + c]).powi(2)).sum();
+                    let inv_s = 1.0 / (sq_s / h as f64 + f64::from(eps)).sqrt();
+                    let ra = (sq_a / h as f64 + f64::from(eps)).sqrt();
+                    let inv_a = 1.0 / ra;
+                    rms_a[st] = ra;
+                    for c in 0..h {
+                        let i = st * h + c;
+                        ns[i] = f64::from(s_prev[base + c]) * inv_s * f64::from(norm_s[i]);
+                        na[i] = f64::from(anchor[base + c]) * inv_a * f64::from(norm_a[i]);
+                    }
+                }
+                let mut mid = vec![0.0f64; r];
+                for j in 0..r {
+                    let mut acc = 0.0f64;
+                    for k in 0..d {
+                        acc += ns[k] * f64::from(entry_a[j * (2 * d) + k]);
+                    }
+                    for k in 0..d {
+                        acc += na[k] * f64::from(entry_a[j * (2 * d) + d + k]);
+                    }
+                    mid[j] = acc;
+                }
+                for st in 0..s {
+                    for c in 0..h {
+                        let i = st * h + c;
+                        let delta: f64 = (0..r).map(|j| f64::from(entry_b[i * r + j]) * mid[j]).sum();
+                        let a = f64::from(anchor[row * d + i]);
+                        let s_hat = ns[i] * rms_a[st];
+                        expected_entry[row * d + i] =
+                            a + f64::from(gs_eff[i]) * (s_hat - a) + f64::from(gm_eff[i]) * delta;
+                    }
+                }
+            }
+
+            // Exact F64 reference for hc_loop_mixer
+            let mut expected_mixer = vec![0.0f64; rows * d];
+            for row in 0..rows {
+                let mut u = vec![0.0f64; d];
+                for st in 0..s {
+                    let base = row * d + st * h;
+                    let sq: f64 = (0..h).map(|c| f64::from(s_prev[base + c]).powi(2)).sum();
+                    let inv = 1.0 / (sq / h as f64 + f64::from(eps)).sqrt();
+                    for c in 0..h {
+                        let i = st * h + c;
+                        u[i] = f64::from(s_prev[base + c]) * inv * f64::from(mix_norm[i]);
+                    }
+                }
+                let mut mid = vec![0.0f64; r];
+                for j in 0..r {
+                    mid[j] = (0..d).map(|k| u[k] * f64::from(mix_a[j * d + k])).sum();
+                }
+                for i in 0..d {
+                    let delta: f64 = (0..r).map(|j| f64::from(mix_b[i * r + j]) * mid[j]).sum();
+                    let xv = f64::from(x_in[row * d + i]);
+                    expected_mixer[row * d + i] =
+                        xv + f64::from(dk_eff[i]) * xv + f64::from(g_eff[i]) * delta;
+                }
+            }
+
+            for device in devices() {
+                let charges = seismic::Charges::tally(&device);
+                let entry_out = at_defaults(&device, magnitude_kernels::hc_loop_entry::native_entry(), &[])
+                    .unwrap()
+                    .call(
+                        &charges,
+                        magnitude_kernels::hc_loop_entry::Args {
+                            anchor: &tensor(&device, DType::F32, &[rows, s, h], &anchor),
+                            s_prev: &tensor(&device, DType::F32, &[rows, s, h], &s_prev),
+                            norm_s: &tensor(&device, DType::F32, &[s, h], &norm_s),
+                            norm_a: &tensor(&device, DType::F32, &[s, h], &norm_a),
+                            entry_a: &tensor(&device, DType::F32, &[r, 2 * d], &entry_a),
+                            entry_b: &tensor(&device, DType::F32, &[d, r], &entry_b),
+                            gs_eff: &tensor(&device, DType::F32, &[d], &gs_eff),
+                            gm_eff: &tensor(&device, DType::F32, &[d], &gm_eff),
+                            epsilon: eps,
+                        },
+                    )
+                    .unwrap();
+                let got_entry = read(&entry_out.value, DType::F32);
+                let max_err_entry = got_entry
+                    .iter()
+                    .zip(&expected_entry)
+                    .map(|(&g, &e)| (f64::from(g) - e).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_err_entry < 1e-4,
+                    "{:?} hc_loop_entry H={h} S={s} R={r} M={rows} max_err={max_err_entry:.3e}",
+                    device.backend()
+                );
+
+                let mixer_out = at_defaults(&device, magnitude_kernels::hc_loop_mixer::native_entry(), &[])
+                    .unwrap()
+                    .call(
+                        &charges,
+                        magnitude_kernels::hc_loop_mixer::Args {
+                            x: &tensor(&device, DType::F32, &[rows, s, h], &x_in),
+                            m_prev: &tensor(&device, DType::F32, &[rows, s, h], &s_prev),
+                            norm: &tensor(&device, DType::F32, &[s, h], &mix_norm),
+                            mix_a: &tensor(&device, DType::F32, &[r, d], &mix_a),
+                            mix_b: &tensor(&device, DType::F32, &[d, r], &mix_b),
+                            g_eff: &tensor(&device, DType::F32, &[d], &g_eff),
+                            dk_eff: &tensor(&device, DType::F32, &[d], &dk_eff),
+                            epsilon: eps,
+                        },
+                    )
+                    .unwrap();
+                let got_mixer = read(&mixer_out.value, DType::F32);
+                let max_err_mixer = got_mixer
+                    .iter()
+                    .zip(&expected_mixer)
+                    .map(|(&g, &e)| (f64::from(g) - e).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_err_mixer < 1e-4,
+                    "{:?} hc_loop_mixer H={h} S={s} R={r} M={rows} max_err={max_err_mixer:.3e}",
+                    device.backend()
+                );
+            }
+        }
+    }
+}

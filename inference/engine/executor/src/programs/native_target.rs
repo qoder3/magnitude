@@ -2985,13 +2985,12 @@ impl NativeTargetProgram {
         if index >= run.executed {
             return Ok(());
         }
-        let (batch, state) = (&run.launch.batch, &run.launch.state);
         let segments = run.segments;
         if index == self.graphs.prepared.stateless_tail() {
             // From here no block publishes state: run the rest over the
             // rows the readout consumes, or not at all without any.
             let rows = run.window.rows;
-            match RowWindow::consumed(batch.out_rows, rows)? {
+            match RowWindow::consumed(run.launch.batch.out_rows, rows)? {
                 None => {
                     run.executed = index;
                     return Ok(());
@@ -3018,8 +3017,10 @@ impl NativeTargetProgram {
                 Some(_) => {}
             }
         }
-        let controls = &run.controls;
         let rows = run.window.rows;
+        self.run_hc_loop_transition(run, index, rows, rotation, submitter)?;
+        let state = &run.launch.state;
+        let controls = &run.controls;
         // A block with listing classes lists the history row tiles the
         // launch's rows see in the smallest class that holds them; a
         // launch that sees more than the largest (many requests with long
@@ -3077,6 +3078,166 @@ impl NativeTargetProgram {
         let stage = self.graphs.prepared.run_stage(index, rows, stages[0], resident);
         self.run_stage(run, index, &class, stage, rotation, submitter)?;
         run.back = (stages.len() > 1).then_some((index, class));
+        Ok(())
+    }
+
+    /// Execute any pre-block looped hyper-connection transition (`SnapshotAnchor`,
+    /// `EnterPassAndMix`, or `Mix`) right before logical block `index` runs.
+    fn run_hc_loop_transition(
+        &self,
+        run: &mut TargetRun<'_>,
+        index: usize,
+        rows: u64,
+        rotation: &mut OutputRotation<'_>,
+        submitter: &mut StepSubmitter,
+    ) -> Result<(), SubmitError> {
+        use super::native_target_graph::hc_loop::HcLoopTransition;
+        let (Some(prepared), Some(bound)) = (
+            self.graphs.prepared.hc_loop.as_ref(),
+            self.graphs.hc_loop.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let Some(transition) = prepared.spec.transition_at(index) else {
+            return Ok(());
+        };
+        let unalloc = self.unallocating();
+        let anchor_buf = run
+            .region
+            .group
+            .loop_anchor
+            .as_ref()
+            .ok_or_else(|| invalid("missing loop_anchor group buffer"))?
+            .clone();
+        let m_prev_buf = run
+            .region
+            .group
+            .loop_m_prev
+            .as_ref()
+            .ok_or_else(|| invalid("missing loop_m_prev group buffer"))?
+            .clone();
+
+        let copy_to = |run: &mut TargetRun<'_>,
+                       dst_buf: &seismic::Tensor,
+                       submitter: &mut StepSubmitter|
+         -> Result<(), SubmitError> {
+            let graph = prepared
+                .copy
+                .get(&rows)
+                .ok_or_else(|| invalid("missing hc loop copy graph for row class"))?;
+            let bound_copy = bound
+                .copy
+                .get(&rows)
+                .ok_or_else(|| invalid("missing bound hc loop copy graph for row class"))?;
+            let dst_slice = run.region.rows(dst_buf, rows)?;
+            let mut active = run
+                .launch
+                .graph_workspace
+                .slot_mut()
+                .activate(&graph.plan)
+                .map_err(device)?;
+            let mut bindings = bound_copy.bindings_for(&graph.plan);
+            bindings.set(&unalloc, &graph.input, &run.hidden.rows).map_err(device)?;
+            bindings.set(&unalloc, &graph.out, &dst_slice).map_err(device)?;
+            let outputs = graph.plan.new_outputs(&unalloc).map_err(device)?;
+            let ready = active.attach(bindings, outputs).map_err(device)?;
+            submitter.queue(ready, |_| {})?;
+            Ok(())
+        };
+
+        match transition {
+            HcLoopTransition::SnapshotAnchor => {
+                copy_to(run, &anchor_buf, submitter)?;
+            }
+            HcLoopTransition::EnterPassAndMix { pass } => {
+                copy_to(run, &m_prev_buf, submitter)?;
+                {
+                    let graph = prepared
+                        .entry
+                        .get(&rows)
+                        .ok_or_else(|| invalid("missing hc loop entry graph for row class"))?;
+                    let bound_entry = bound
+                        .entry
+                        .get(pass)
+                        .and_then(|m| m.get(&rows))
+                        .ok_or_else(|| invalid("missing bound hc loop entry graph"))?;
+                    let anchor_slice = run.region.rows(&anchor_buf, rows)?;
+                    let m_prev_slice = run.region.rows(&m_prev_buf, rows)?;
+                    let mut active = run
+                        .launch
+                        .graph_workspace
+                        .slot_mut()
+                        .activate(&graph.plan)
+                        .map_err(device)?;
+                    let mut bindings = bound_entry.bindings_for(&graph.plan);
+                    bindings.set(&unalloc, &graph.anchor, &anchor_slice).map_err(device)?;
+                    bindings.set(&unalloc, &graph.s_prev, &m_prev_slice).map_err(device)?;
+                    let (next, _) = rotation.run_free(&graph.plan, |outputs| {
+                        let ready = active.attach(bindings, outputs).map_err(device)?;
+                        submitter.queue_as(ready, false, |_| {})
+                    })?;
+                    let out_rows = rotation
+                        .outputs(next)
+                        .exported(&graph.output)
+                        .ok_or_else(|| invalid("hc loop entry output was not exported"))?;
+                    run.hidden.rows = out_rows;
+                    run.carried = None;
+                    rotation.recycle(std::mem::replace(&mut run.output, next))?;
+                }
+                self.run_hc_loop_mixer(run, prepared, bound, pass, 0, rows, &m_prev_buf, rotation, submitter)?;
+            }
+            HcLoopTransition::Mix { pass, step } => {
+                self.run_hc_loop_mixer(run, prepared, bound, pass, step, rows, &m_prev_buf, rotation, submitter)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_hc_loop_mixer(
+        &self,
+        run: &mut TargetRun<'_>,
+        prepared: &super::native_target_graph::hc_loop::PreparedHcLoop,
+        bound: &super::native_target_graph::hc_loop::BoundHcLoop,
+        pass: usize,
+        step: usize,
+        rows: u64,
+        m_prev_buf: &seismic::Tensor,
+        rotation: &mut OutputRotation<'_>,
+        submitter: &mut StepSubmitter,
+    ) -> Result<(), SubmitError> {
+        let unalloc = self.unallocating();
+        let graph = prepared
+            .mixer
+            .get(&rows)
+            .ok_or_else(|| invalid("missing hc loop mixer graph for row class"))?;
+        let bound_mixer = bound
+            .mixer
+            .get(pass)
+            .and_then(|steps| steps.get(step))
+            .and_then(|m| m.get(&rows))
+            .ok_or_else(|| invalid("missing bound hc loop mixer graph"))?;
+        let m_prev_slice = run.region.rows(m_prev_buf, rows)?;
+        let mut active = run
+            .launch
+            .graph_workspace
+            .slot_mut()
+            .activate(&graph.plan)
+            .map_err(device)?;
+        let mut bindings = bound_mixer.bindings_for(&graph.plan);
+        bindings.set(&unalloc, &graph.x, &run.hidden.rows).map_err(device)?;
+        bindings.set(&unalloc, &graph.m_prev, &m_prev_slice).map_err(device)?;
+        let (next, _) = rotation.run_free(&graph.plan, |outputs| {
+            let ready = active.attach(bindings, outputs).map_err(device)?;
+            submitter.queue_as(ready, false, |_| {})
+        })?;
+        let out_rows = rotation
+            .outputs(next)
+            .exported(&graph.output)
+            .ok_or_else(|| invalid("hc loop mixer output was not exported"))?;
+        run.hidden.rows = out_rows;
+        run.carried = None;
+        rotation.recycle(std::mem::replace(&mut run.output, next))?;
         Ok(())
     }
 

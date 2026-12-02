@@ -481,3 +481,140 @@ native repeat_rows for cpu from "cpu/repeat_rows.rs":
     launch repeat_rows:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
+
+# Pre-folded gated-workspace entry transition for looped hyper-connection
+# cores (Looped Qwen3.8-Flash-Next, `HCWorkspaceEntry`):
+#   ns    = group_rms(s_prev, norm_s, eps)
+#   na    = group_rms(anchor, norm_a, eps)
+#   s_hat = ns * rms_per_stream(anchor, eps)
+#   delta = ([ns || na] @ entry_a^T) @ entry_b^T
+#   out   = anchor + gs_eff * (s_hat - anchor) + gm_eff * delta
+# All weights and intermediates are F32; `gs_eff` and `gm_eff` already carry
+# their pre-folded pass/remaining-pass conditioning and tanh/gate multipliers.
+fn hc_loop_entry[M, H, S, R](anchor: &tensor[M, S, H] f32, s_prev: &tensor[M, S, H] f32,
+    norm_s: &tensor[S, H] f32, norm_a: &tensor[S, H] f32,
+    entry_a: &tensor[R, 2 * S * H] f32, entry_b: &tensor[S * H, R] f32,
+    gs_eff: &tensor[S * H] f32, gm_eff: &tensor[S * H] f32, epsilon: f32)
+    -> tensor[M, S * H] f32 where S >= 1 and R >= 1:
+    let mut ns = tensor[M, S * H] f32
+    let mut na = tensor[M, S * H] f32
+    let mut rms_a = tensor[M, S] f32
+    let mut mid = tensor[M, R] f32
+    let mut result = tensor[M, S * H] f32
+    parallel for row in 0..M:
+        parallel for stream in 0..S:
+            let mut sq_s = f32(0.0)
+            let mut sq_a = f32(0.0)
+            for column in 0..H:
+                let vs = s_prev[row, stream, column]
+                let va = anchor[row, stream, column]
+                sq_s = fma(vs, vs, sq_s)
+                sq_a = fma(va, va, sq_a)
+            let inv_s = rsqrt(sq_s / f32(H) + epsilon)
+            let var_a = sq_a / f32(H) + epsilon
+            let inv_a = rsqrt(var_a)
+            rms_a[row, stream] = sqrt(var_a)
+            for column in 0..H:
+                let at = stream * H + column
+                ns[row, at] = s_prev[row, stream, column] * inv_s * norm_s[stream, column]
+                na[row, at] = anchor[row, stream, column] * inv_a * norm_a[stream, column]
+    parallel for row in 0..M:
+        parallel for r in 0..R:
+            let mut acc = f32(0.0)
+            for k in 0..S * H:
+                acc = fma(ns[row, k], entry_a[r, k], acc)
+            for k in 0..S * H:
+                acc = fma(na[row, k], entry_a[r, S * H + k], acc)
+            mid[row, r] = acc
+    parallel for row in 0..M:
+        parallel for stream in 0..S:
+            for column in 0..H:
+                let at = stream * H + column
+                let mut delta = f32(0.0)
+                for r in 0..R:
+                    delta = fma(entry_b[at, r], mid[row, r], delta)
+                let a = anchor[row, stream, column]
+                let s_hat = ns[row, at] * rms_a[row, stream]
+                result[row, at] = a + gs_eff[at] * (s_hat - a) + gm_eff[at] * delta
+    return result
+
+native hc_loop_entry for metal from "metal/hc_loop_entry.metal":
+    scratch cat bytes (M * 2 * S * H * 4)
+    scratch rms_a bytes (M * S * 4)
+    scratch mid bytes (M * R * 4)
+    launch hc_loop_entry_norm:
+        threadgroups (S, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch hc_loop_entry_down:
+        threadgroups (R, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch hc_loop_entry_up:
+        threadgroups (ceil_div(S * H, 8), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (R * 4)
+
+native hc_loop_entry for cpu from "cpu/hc_loop_entry.rs":
+    launch hc_loop_entry:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((2 * S * H + S + R) * 4)
+
+# Pre-folded per-layer cross-pass mixer for looped hyper-connection cores
+# (Looped Qwen3.8-Flash-Next, `HCCrossPassMixer`):
+#   u     = group_rms(m_prev, norm, eps)
+#   delta = (u @ mix_a^T) @ mix_b^T
+#   out   = x + dk_eff * x + g_eff * delta
+# All weights and intermediates are F32; `g_eff` and `dk_eff` already carry
+# their pre-folded pass/remaining-pass conditioning and gate multipliers.
+fn hc_loop_mixer[M, H, S, R](x: &tensor[M, S, H] f32, m_prev: &tensor[M, S, H] f32,
+    norm: &tensor[S, H] f32, mix_a: &tensor[R, S * H] f32, mix_b: &tensor[S * H, R] f32,
+    g_eff: &tensor[S * H] f32, dk_eff: &tensor[S * H] f32, epsilon: f32)
+    -> tensor[M, S * H] f32 where S >= 1 and R >= 1:
+    let mut u = tensor[M, S * H] f32
+    let mut mid = tensor[M, R] f32
+    let mut result = tensor[M, S * H] f32
+    parallel for row in 0..M:
+        parallel for stream in 0..S:
+            let mut sq = f32(0.0)
+            for column in 0..H:
+                let v = m_prev[row, stream, column]
+                sq = fma(v, v, sq)
+            let inv = rsqrt(sq / f32(H) + epsilon)
+            for column in 0..H:
+                u[row, stream * H + column] = m_prev[row, stream, column] * inv * norm[stream, column]
+    parallel for row in 0..M:
+        parallel for r in 0..R:
+            let mut acc = f32(0.0)
+            for k in 0..S * H:
+                acc = fma(u[row, k], mix_a[r, k], acc)
+            mid[row, r] = acc
+    parallel for row in 0..M:
+        parallel for stream in 0..S:
+            for column in 0..H:
+                let at = stream * H + column
+                let mut delta = f32(0.0)
+                for r in 0..R:
+                    delta = fma(mix_b[at, r], mid[row, r], delta)
+                let xv = x[row, stream, column]
+                result[row, at] = xv + dk_eff[at] * xv + g_eff[at] * delta
+    return result
+
+native hc_loop_mixer for metal from "metal/hc_loop_mixer.metal":
+    scratch u bytes (M * S * H * 4)
+    scratch mid bytes (M * R * 4)
+    launch hc_loop_mixer_norm:
+        threadgroups (S, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch hc_loop_mixer_down:
+        threadgroups (R, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch hc_loop_mixer_up:
+        threadgroups (ceil_div(S * H, 8), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (R * 4)
+
+native hc_loop_mixer for cpu from "cpu/hc_loop_mixer.rs":
+    launch hc_loop_mixer:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((S * H + R) * 4)

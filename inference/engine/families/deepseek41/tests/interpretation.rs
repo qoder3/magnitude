@@ -114,6 +114,7 @@ fn slice_a_binds_every_layer_zero_form_from_its_header() {
                 norm_epsilon: epsilon,
                 input: magnitude_family_contracts::SinkhornInput::PreviousSite,
             },
+            loop_core: None,
         })
     );
     assert_eq!(

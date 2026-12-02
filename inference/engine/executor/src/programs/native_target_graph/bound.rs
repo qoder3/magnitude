@@ -49,6 +49,9 @@ pub(crate) struct BoundTargetGraphs {
     /// Bound `ResidualForm::BlockAttention` executor when the target uses
     /// Block Attention Residuals (Inkling 2); `None` for standard sealed graphs.
     pub(crate) block_attn_res: Option<Arc<super::block_attn_res::BoundBlockAttnRes>>,
+    /// Bound pre-folded looped hyper-connection transition graphs, when the
+    /// target declares `HyperConnections::loop_core`.
+    pub(crate) hc_loop: Option<super::hc_loop::BoundHcLoop>,
 }
 
 /// A run of a step of its load's expert bank: the bank, the step's
@@ -369,6 +372,9 @@ pub(crate) struct GroupBuffers {
     pool_slots: Vec<seismic::Tensor>,
     /// Per history read, `(slot, pool_blocks)` into `pool_slots`.
     pool_by_read: Vec<Option<(usize, u64)>>,
+    /// Looped hyper-connection core snapshots (`[places * region_rows, S * H]` F32).
+    pub(crate) loop_anchor: Option<seismic::Tensor>,
+    pub(crate) loop_m_prev: Option<seismic::Tensor>,
 }
 
 impl GroupBuffers {
@@ -469,6 +475,8 @@ impl GroupBuffers {
             picks_by_read: extents.picks_by_read,
             pool_slots,
             pool_by_read: extents.pool_by_read,
+            loop_anchor: allocate(&extents.loop_anchor)?,
+            loop_m_prev: allocate(&extents.loop_m_prev)?,
         })
     }
 
@@ -559,6 +567,8 @@ impl GroupBuffers {
             .chain(operands)
             .chain(picks)
             .chain(pool)
+            .chain(&self.loop_anchor)
+            .chain(&self.loop_m_prev)
     }
 }
 
@@ -618,11 +628,15 @@ impl BoundTargetGraphs {
     /// nodes of the two small maps of entry bindings are the allocator's
     /// and are not in it.
     pub(super) fn host_heap(&self) -> Result<HostHeap, String> {
-        let entries = self.entry_bound.values().chain(
-            self.per_layer
-                .iter()
-                .flat_map(|per_layer| per_layer.bound.values()),
-        );
+        let entries = self
+            .entry_bound
+            .values()
+            .chain(
+                self.per_layer
+                    .iter()
+                    .flat_map(|per_layer| per_layer.bound.values()),
+            )
+            .chain(self.hc_loop.iter().flat_map(super::hc_loop::BoundHcLoop::bindings));
         let blocks = self.bound.iter().flat_map(|block| {
             let runs = block.runs.iter().chain(&block.untapped).map(|(_, bound)| bound);
             runs.chain(block.passes.iter().map(|(_, bound)| bound))

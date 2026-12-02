@@ -9,6 +9,7 @@ mod bound;
 mod certify;
 mod classes;
 mod entry;
+pub(crate) mod hc_loop;
 mod heap;
 #[cfg(test)]
 mod outline_parity;
@@ -239,6 +240,10 @@ struct GroupExtents {
     /// mapping.
     pool: Vec<Extents>,
     pool_by_read: Vec<Option<(usize, u64)>>,
+    /// Looped hyper-connection core snapshots: `[rows, S * H]` F32 anchor and
+    /// previous-pass residual buffers (`GroupBuffers::{loop_anchor, loop_m_prev}`).
+    loop_anchor: Option<Extents>,
+    loop_m_prev: Option<Extents>,
 }
 
 impl GroupExtents {
@@ -270,7 +275,17 @@ impl GroupExtents {
             picks_by_read: Vec::new(),
             pool: Vec::new(),
             pool_by_read: Vec::new(),
+            loop_anchor: None,
+            loop_m_prev: None,
         }
+    }
+
+    pub(super) fn with_hc_loop(mut self, wide: Option<u64>, rows: u64) -> Self {
+        if let Some(width) = wide {
+            self.loop_anchor = Some((Element::f32(), vec![rows, width]));
+            self.loop_m_prev = Some((Element::f32(), vec![rows, width]));
+        }
+        self
     }
 
     /// Attach the per-carry `[rows, quantized]` extents for a group of `places`
@@ -324,6 +339,8 @@ impl GroupExtents {
             .chain(operand_carry)
             .chain(picks)
             .chain(pool)
+            .chain(&self.loop_anchor)
+            .chain(&self.loop_m_prev)
     }
 
     /// Bytes of the group's own buffers.
@@ -386,6 +403,9 @@ struct GroupRows {
     /// The rows of one chain region of the launch-row buffers: the largest
     /// row class.
     region_rows: u64,
+    /// Width `S * H` of the looped hyper-connection anchor and previous-pass
+    /// snapshot buffers, when the decoder declares `HyperConnections::loop_core`.
+    hc_loop_width: Option<u64>,
 }
 
 impl GroupRows {
@@ -411,6 +431,7 @@ impl GroupRows {
             picked: PickedBuffers::of(geometry, state, plan, picked)?,
             max_segments,
             region_rows: largest_rows,
+            hc_loop_width: hc_loop::HcLoopSpec::of(geometry).map(|spec| spec.wide()),
         })
     }
 
@@ -428,6 +449,7 @@ impl GroupRows {
         GroupExtents::of(self.taps, self.per_layer, self.tokens, self.guesses, served, rows)
             .with_operand_carry(self.operand_carry, places)
             .with_picked(&self.picked, self.max_segments, rows)
+            .with_hc_loop(self.hc_loop_width, rows)
     }
 
     /// The bytes a group of `places` places' own buffers hold beside the
@@ -506,6 +528,7 @@ mod group_extents_tests {
             picked: PickedBuffers::default(),
             max_segments: 0,
             region_rows: 64,
+            hc_loop_width: None,
         };
         // Floor (1 place) is charged in binding_constant_bytes; group_bytes(1) is 0.
         assert_eq!(rows.extents(&[], 1).bytes().unwrap(), 2 * pair_bytes);
@@ -532,6 +555,7 @@ mod group_extents_tests {
                 picked,
                 max_segments: 16,
                 region_rows: 1024,
+                hc_loop_width: None,
             }
         };
 
@@ -591,6 +615,7 @@ mod group_extents_tests {
             picked,
             max_segments: 4,
             region_rows: 16,
+            hc_loop_width: None,
         };
         let picks_total: u64 = rows.picked.picks_slots.iter().map(|&top| 16 * top * 4).sum();
         let pool_total: u64 = rows.picked.pool_slots.iter().map(|&b| 16 * (b + 4) * 2 * 4).sum();

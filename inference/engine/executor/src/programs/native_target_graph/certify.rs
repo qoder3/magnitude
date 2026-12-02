@@ -11,6 +11,7 @@ use super::{
         slot_classes, slot_scores,
     },
     entry::{EntryTokens, certify_entry, notice_bytes, notice_rows, target_view},
+    hc_loop::{HcLoopGraphed, HcLoopLayouts, HcLoopSpec, certify_hc_loop},
     heap::{
         GraphCounts, PlannedHeap, PlannedSealedGraphs, SealedGraphsHeap, block_binding_storage,
         block_graph_storage,
@@ -546,7 +547,7 @@ impl CheckedTargetFamily {
             .downcast_ref::<Mutex<FamilyLayouts<SizingOutline>>>()
             .expect("invariant violated: target cache handle is not FamilyLayouts<SizingOutline>");
         let mut guard = mutex.lock().expect("target family layout cache mutex poisoned");
-        if guard.matches_scope(backend, load, &outline, plan) {
+        if guard.matches_scope(backend, load, geometry, &outline, plan) {
             guard.ensure_entries(backend, load, geometry, &outline)?;
             guard.certify_checked(outline, load, geometry, state, plan, limits, pass, Arc::clone(cache))
         } else {
@@ -579,7 +580,7 @@ impl CheckedTargetFamily {
             .downcast_ref::<Mutex<FamilyLayouts<SizingOutline>>>()
             .expect("invariant violated: target cache handle is not FamilyLayouts<SizingOutline>");
         let mut guard = mutex.lock().expect("target family layout cache mutex poisoned");
-        if guard.matches_scope(backend, load, &outline, plan) {
+        if guard.matches_scope(backend, load, geometry, &outline, plan) {
             guard.ensure_entries(backend, load, geometry, &outline)?;
             guard.certify_checked_pair(outline, load, geometry, state, plan, limits, pass, Arc::clone(cache))
         } else {
@@ -616,6 +617,9 @@ pub(super) struct TargetFamilyCertificate<L = NativeGraphLayout> {
     pub(super) entries: BTreeMap<EntryTokens, L>,
     /// The per-layer entry graph's layout, of a per-layer entry.
     pub(super) per_layer: Option<L>,
+    /// Certified layouts for looped hyper-connection transition graphs, when
+    /// the decoder declares `HyperConnections::loop_core`.
+    pub(super) hc_loop: Option<HcLoopLayouts<L>>,
     /// Per block, its certified graphs by topology (`class_topology`).
     pub(super) blocks: Vec<BTreeMap<Topology, CertifiedBlockGraph<L>>>,
     /// Per tapped block, its untapped graphs' (`FamilyOutline::untapped`):
@@ -742,12 +746,14 @@ struct LayoutsScope {
     max_slots: u64,
     max_segments: u64,
     per_layer: Option<PerLayerScope>,
+    hc_loop: Option<HcLoopSpec>,
 }
 
 impl LayoutsScope {
     fn of(
         backend: BackendName,
         load: &ModelLoadPlan,
+        geometry: &Decoder,
         outline: &FamilyOutline,
         plan: &TargetProgramPlan,
     ) -> Self {
@@ -757,6 +763,7 @@ impl LayoutsScope {
             max_slots: outline.max_slots,
             max_segments: outline.max_segments,
             per_layer: PerLayerScope::of(load, plan),
+            hc_loop: HcLoopSpec::of(geometry),
         }
     }
 }
@@ -855,6 +862,7 @@ struct FamilyLayouts<L> {
     entry_generation: u64,
     entries: BTreeMap<EntryTokens, L>,
     per_layer: Option<L>,
+    hc_loop: Option<(HcLoopLayouts<L>, HcLoopSpec)>,
     empty_layouts: Arc<ShapeLayouts<L>>,
     /// A shape's launch graphs, keyed by the shape, which holds the stages
     /// they are sealed in (`BlockGraphShape::served`).
@@ -1160,7 +1168,10 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             }
             _ => return Err("the per-layer entry's binding and geometry disagree".into()),
         };
-        let scope = LayoutsScope::of(backend, load, outline, plan);
+        let hc_loop = HcLoopSpec::of(geometry)
+            .map(|spec| Ok::<_, GraphError>((certify_hc_loop(backend, spec, row_classes)?, spec)))
+            .transpose()?;
+        let scope = LayoutsScope::of(backend, load, geometry, outline, plan);
         let entry_scope = EntryScope::of(load);
         Ok(Self {
             scope,
@@ -1168,6 +1179,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             entry_generation: 0,
             entries,
             per_layer,
+            hc_loop,
             empty_layouts: Arc::new(ShapeLayouts::new()),
             launches: Vec::new(),
             launch_index: fx_map(),
@@ -1228,6 +1240,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
         &self,
         backend: BackendName,
         load: &ModelLoadPlan,
+        geometry: &Decoder,
         outline: &FamilyOutline,
         plan: &TargetProgramPlan,
     ) -> bool {
@@ -1236,6 +1249,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             && self.scope.max_slots == outline.max_slots
             && self.scope.max_segments == outline.max_segments
             && self.scope.per_layer == PerLayerScope::of(load, plan)
+            && self.scope.hc_loop == HcLoopSpec::of(geometry)
     }
 
     fn ensure_entries(
@@ -1337,7 +1351,12 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             census.kernels = cached.clone();
         } else {
             let mut seen: FxHashSet<&seismic::KernelRequest> = fx_set();
-            for layout in self.entries.values().chain(&self.per_layer) {
+            for layout in self
+                .entries
+                .values()
+                .chain(&self.per_layer)
+                .chain(self.hc_loop.iter().flat_map(|(l, _)| l.iter()))
+            {
                 if let Some((_, kernels, _)) = layout.sizing_census() {
                     seen.extend(kernels.iter());
                 }
@@ -1373,6 +1392,21 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             if let Some((calls, _, timelines)) = per_layer.sizing_census() {
                 census.entry_calls.extend_from_slice(calls);
                 census.entry_timelines += timelines;
+            }
+        }
+        if let Some((hc_loop, spec)) = &self.hc_loop {
+            let (copy_runs, entry_runs, mixer_runs) = spec.runs_per_launch();
+            for (layout, count) in [
+                (&hc_loop.copy, copy_runs),
+                (&hc_loop.entry, entry_runs),
+                (&hc_loop.mixer, mixer_runs),
+            ] {
+                if let Some((calls, _, timelines)) = layout.sizing_census() {
+                    for _ in 0..count {
+                        census.entry_calls.extend_from_slice(calls);
+                        census.entry_timelines += timelines;
+                    }
+                }
             }
         }
         let decode_form = RowForm::of(1);
@@ -1483,6 +1517,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             upload_regions: core.upload_regions,
             entries: self.entries.clone(),
             per_layer: self.per_layer.clone(),
+            hc_loop: self.hc_loop.as_ref().map(|(l, _)| l.clone()),
             blocks,
             untapped,
             stage_axes: core.stage_axes,
@@ -1850,7 +1885,12 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
         ids: ResolvedFamilyIds,
     ) -> Result<CertifiedCore<L>, GraphError> {
         let mut family = CheckedGraphFamilyResources::new();
-        for layout in self.entries.values().chain(&self.per_layer) {
+        for layout in self
+            .entries
+            .values()
+            .chain(&self.per_layer)
+            .chain(self.hc_loop.iter().flat_map(|(l, _)| l.iter()))
+        {
             family.include(layout.storage_bytes(), []);
         }
         let distinct_block_pairs: Vec<(usize, usize, Option<usize>, Arc<ShapeLayouts<L>>, Arc<ShapeLayouts<L>>)> =
@@ -1953,6 +1993,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                 .collect(),
         );
         let constants = family.constant_heap()?;
+        let hc_loop_ref = self.hc_loop.as_ref().map(|(l, s)| (l, *s));
         let composition = TargetFamilyComposition::compose(
             &outline,
             &served,
@@ -1963,6 +2004,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             limits,
             &self.entries,
             self.per_layer.as_ref(),
+            hc_loop_ref,
             &by_holder,
             &holder_maps,
             &ids.untapped_holders,
@@ -1981,6 +2023,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             limits,
             &self.entries,
             self.per_layer.as_ref(),
+            hc_loop_ref,
             &by_holder,
             &holder_maps,
             &ids.untapped_holders,
@@ -2045,6 +2088,7 @@ struct TargetFamilyComposition {
 enum Graphed {
     Entry(EntryTokens),
     PerLayer,
+    HcLoop(HcLoopGraphed),
     Block(usize, Topology),
     Untapped(usize, Topology),
 }
@@ -2068,6 +2112,7 @@ impl TargetFamilyComposition {
         limits: ResourceLimits,
         entries: &BTreeMap<EntryTokens, L>,
         per_layer: Option<&L>,
+        hc_loop: Option<(&HcLoopLayouts<L>, HcLoopSpec)>,
         by_holder: &FxHashMap<(Holder, Topology), &CertifiedBlockGraph<L>>,
         holder_maps: &FxHashMap<Holder, (&ShapeLayouts<L>, &ShapeLayouts<L>)>,
         untapped_holders: &[Option<Holder>],
@@ -2156,6 +2201,15 @@ impl TargetFamilyComposition {
         if per_layer.is_some() {
             entry_ids.push(intern(Graphed::PerLayer));
         }
+        if let Some((_, spec)) = hc_loop {
+            let (copy_runs, entry_runs, mixer_runs) = spec.runs_per_launch();
+            let copy_id = intern(Graphed::HcLoop(HcLoopGraphed::Copy));
+            let entry_id = intern(Graphed::HcLoop(HcLoopGraphed::Entry));
+            let mixer_id = intern(Graphed::HcLoop(HcLoopGraphed::Mixer));
+            entry_ids.extend(std::iter::repeat_n(copy_id, copy_runs as usize));
+            entry_ids.extend(std::iter::repeat_n(entry_id, entry_runs as usize));
+            entry_ids.extend(std::iter::repeat_n(mixer_id, mixer_runs as usize));
+        }
 
         // 1. Sealed & bound host heaps (closed-form O(B × R × T) arithmetic).
         let row_count = row_classes.len() as u64;
@@ -2171,6 +2225,27 @@ impl TargetFamilyComposition {
                         .ok_or("planned graph binding heap overflows")?,
                 )
                 .ok_or("planned graph binding heap overflows")?;
+        }
+        if let Some((layouts, spec)) = hc_loop {
+            let (copy_b, entry_b, mixer_b) = spec.bindings_per_row_class();
+            for (layout, b_count) in [
+                (&layouts.copy, copy_b),
+                (&layouts.entry, entry_b),
+                (&layouts.mixer, mixer_b),
+            ] {
+                planned_most.seal_many(layout, row_count)?;
+                let total_b = row_count
+                    .checked_mul(b_count)
+                    .ok_or("planned hc_loop binding count overflows")?;
+                bound = bound
+                    .plus(
+                        layout
+                            .bound_heap()
+                            .times(total_b)
+                            .ok_or("planned graph binding heap overflows")?,
+                    )
+                    .ok_or("planned graph binding heap overflows")?;
+            }
         }
         let mut planned_least = planned_most.clone();
         let mut sealed_most = GraphCounts::default();
@@ -2345,6 +2420,11 @@ impl TargetFamilyComposition {
         }
         if let Some(bytes) = largest(&mut per_layer.into_iter()) {
             upload_regions.push(bytes);
+        }
+        if let Some((layouts, _)) = hc_loop {
+            if let Some(bytes) = largest(&mut layouts.iter().into_iter()) {
+                upload_regions.push(bytes);
+            }
         }
         upload_regions.push(controls.region_bytes());
         let mut region_cache: FxHashMap<(usize, Option<Holder>), Vec<u64>> = fx_map();
@@ -2559,6 +2639,9 @@ impl TargetFamilyComposition {
             let layout = match graphed {
                 Graphed::Entry(source) => &entries[&source],
                 Graphed::PerLayer => per_layer.ok_or("a per-layer run has no layout")?,
+                Graphed::HcLoop(kind) => hc_loop
+                    .map(|(l, _)| l.get(kind))
+                    .ok_or("an hc_loop run has no layout")?,
                 Graphed::Block(index, topology) => {
                     &by_holder
                         .get(&(Holder::Block(index), topology))
@@ -2640,6 +2723,7 @@ fn verify_composition_against_enumeration<L: Certified>(
     limits: ResourceLimits,
     entries: &BTreeMap<EntryTokens, L>,
     per_layer: Option<&L>,
+    hc_loop: Option<(&HcLoopLayouts<L>, HcLoopSpec)>,
     by_holder: &FxHashMap<(Holder, Topology), &CertifiedBlockGraph<L>>,
     holder_maps: &FxHashMap<Holder, (&ShapeLayouts<L>, &ShapeLayouts<L>)>,
     untapped_holders: &[Option<Holder>],
@@ -2671,7 +2755,11 @@ fn verify_composition_against_enumeration<L: Certified>(
     let count = |enumeration: &BlockGraphEnumeration| {
         let mut planned = PlannedHeap::default();
         for _ in &outline.row_classes {
-            for layout in entries.values().chain(per_layer) {
+            for layout in entries
+                .values()
+                .chain(per_layer)
+                .chain(hc_loop.iter().flat_map(|(l, _)| l.iter()))
+            {
                 planned.seal(layout)?;
             }
         }
@@ -2703,6 +2791,18 @@ fn verify_composition_against_enumeration<L: Certified>(
     for _ in &outline.row_classes {
         for layout in entries.values().chain(per_layer) {
             binding(layout)?;
+        }
+        if let Some((layouts, spec)) = hc_loop {
+            let (copy_b, entry_b, mixer_b) = spec.bindings_per_row_class();
+            for (layout, b_count) in [
+                (&layouts.copy, copy_b),
+                (&layouts.entry, entry_b),
+                (&layouts.mixer, mixer_b),
+            ] {
+                for _ in 0..b_count {
+                    binding(layout)?;
+                }
+            }
         }
     }
     let mut block_classes = vec![GraphCounts::default(); outline.shapes.len()];
@@ -2769,6 +2869,7 @@ fn verify_composition_against_enumeration<L: Certified>(
     let ref_upload_regions: Vec<u64> = largest(&mut entries.values())
         .into_iter()
         .chain(largest(&mut per_layer.into_iter()))
+        .chain(hc_loop.and_then(|(l, _)| largest(&mut l.iter().into_iter())))
         .chain([enumeration.controls.region_bytes()])
         .chain((0..outline.shapes.len()).flat_map(|index| {
             let first = outline.first_of_shape(index);
@@ -2816,6 +2917,15 @@ fn verify_composition_against_enumeration<L: Certified>(
     }
     if per_layer.is_some() {
         entry_ids.push(intern(Graphed::PerLayer));
+    }
+    if let Some((_, spec)) = hc_loop {
+        let (copy_runs, entry_runs, mixer_runs) = spec.runs_per_launch();
+        let copy_id = intern(Graphed::HcLoop(HcLoopGraphed::Copy));
+        let entry_id = intern(Graphed::HcLoop(HcLoopGraphed::Entry));
+        let mixer_id = intern(Graphed::HcLoop(HcLoopGraphed::Mixer));
+        entry_ids.extend(std::iter::repeat_n(copy_id, copy_runs as usize));
+        entry_ids.extend(std::iter::repeat_n(entry_id, entry_runs as usize));
+        entry_ids.extend(std::iter::repeat_n(mixer_id, mixer_runs as usize));
     }
     let mut once_staged: Vec<(u16, OnceStage, u64)> = Vec::new();
     let mut run_entries: Vec<(usize, StagedClass, u16)> = Vec::new();
@@ -2865,6 +2975,7 @@ fn verify_composition_against_enumeration<L: Certified>(
                 Graphed::Block(_, (_, _, _, Stage::Once(_), _)) => true,
                 Graphed::Entry(_)
                 | Graphed::PerLayer
+                | Graphed::HcLoop(_)
                 | Graphed::Block(..)
                 | Graphed::Untapped(..) => !direct_launch,
             };
@@ -2888,6 +2999,9 @@ fn verify_composition_against_enumeration<L: Certified>(
         let layout = match graphed {
             Graphed::Entry(source) => &entries[&source],
             Graphed::PerLayer => per_layer.ok_or("a per-layer run has no layout")?,
+            Graphed::HcLoop(kind) => hc_loop
+                .map(|(l, _)| l.get(kind))
+                .ok_or("an hc_loop run has no layout")?,
             Graphed::Block(index, topology) => &by_holder[&(Holder::Block(index), topology)].layout,
             Graphed::Untapped(index, topology) => &by_holder[&(Holder::Untapped(index), topology)].layout,
         };
@@ -3022,6 +3136,7 @@ mod cache_scope_tests {
                 projection: Some(proj_a.clone()),
                 norm: Some(norm.clone()),
             }),
+            hc_loop: None,
         };
         let different_binding = LayoutsScope {
             per_layer: Some(PerLayerScope {

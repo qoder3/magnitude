@@ -847,6 +847,7 @@ pub fn inspect_components(
                     norm_epsilon: geometry.epsilon,
                     input: SinkhornInput::PreviousSite,
                 },
+                loop_core: None,
             }),
             entry: EntryForm {
                 embedding,

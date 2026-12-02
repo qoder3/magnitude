@@ -26,9 +26,11 @@ pub use decoder::{
     BlockTransition, Branch, BranchOutput, Candidates, CausalShortConv, CrossPassInput,
     CrossPassMessage, DecayGate, Decoder, DeferredForm, DenseFfn, DynamicConvTap, EmbeddingScale,
     EntryForm, EntryNorm, ExitForm, ExitNorm, ExitSite, ExpertSelection, FeedForwardUp,
-    GateFunction, GateGranularity, GateProjection, GatedDelta, GluCap, GluLimit, HeadNorm,
+    GateFunction, GateGranularity, GateProjection, GatedDelta, GluCap, GluLimit,
+    HcCrossPassMixerWeights, HcWorkspaceEntryWeights, HeadNorm,
     HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource, HyperConnectionExit,
-    HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights, HyperConnections,
+    HyperConnectionInput, HyperConnectionLoop, HyperConnectionMixing, HyperConnectionWeights,
+    HyperConnections,
     Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts, LayerNorm,
     LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController, NGramConvolution,
     NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputProjection,
@@ -748,6 +750,15 @@ impl std::hash::Hash for ImportTransform {
 pub enum WeightScope {
     /// Entry and exit weights of the decoder.
     Target,
+    /// Pre-folded workspace entry of extra pass `pass` (`0..num_passes - 1`) in
+    /// a looped hyper-connection core.
+    TargetLoopEntry(u32),
+    /// Pre-folded cross-pass mixer at `(pass, step)` in a looped
+    /// hyper-connection core.
+    TargetLoopMixer {
+        pass: u32,
+        step: u32,
+    },
     TargetSublayer(SublayerIndex),
     TargetBranch {
         sublayer: SublayerIndex,
@@ -822,6 +833,19 @@ pub enum WeightKind {
     HyperConnectionFunction,
     HyperConnectionBase,
     HyperConnectionScale,
+    /// Pre-folded looped hyper-connection workspace entry weights (F32).
+    HcLoopEntryNormS,
+    HcLoopEntryNormA,
+    HcLoopEntryA,
+    HcLoopEntryB,
+    HcLoopEntryGs,
+    HcLoopEntryGm,
+    /// Pre-folded looped hyper-connection cross-pass mixer weights (F32).
+    HcLoopMixerNorm,
+    HcLoopMixerA,
+    HcLoopMixerB,
+    HcLoopMixerG,
+    HcLoopMixerDk,
     /// A block-attention residual query (sublayer scope, or `Shared` in
     /// target scope for the exit query).
     BlockAttentionQuery(BlockAttentionStream),
@@ -2226,6 +2250,7 @@ mod tests {
         model.decoder.residual = ResidualForm::HyperConnections(HyperConnections {
             streams: 2,
             mixing: HyperConnectionMixing::LowRankGated { rank: 3 },
+            loop_core: None,
         });
         model.decoder.exit.norm = exit(low_rank("output", false));
         model
@@ -2361,6 +2386,7 @@ mod tests {
                 norm_epsilon: 1e-20,
                 input,
             },
+            loop_core: None,
         });
         model.decoder.exit.norm = ExitNorm::HyperConnectionHead(HyperConnectionExit {
             site,
@@ -2856,6 +2882,7 @@ mod tests {
         overflowing.residual = ResidualForm::HyperConnections(HyperConnections {
             streams: 4,
             mixing: HyperConnectionMixing::LowRankGated { rank: 3 },
+            loop_core: None,
         });
         assert_eq!(
             residual_head(12)

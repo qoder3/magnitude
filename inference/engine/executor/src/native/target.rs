@@ -48,6 +48,7 @@ pub struct TargetKernels {
     pub(super) per_layer: HashMap<crate::PerLayerBinding, PerLayerKernels>,
     pub(super) parallel: HashMap<crate::ParallelBinding, ParallelKernels>,
     pub(super) streams: StreamsEntryKernels,
+    pub(super) hc_loop: Option<HcLoopKernels>,
     pub(super) ngram: HashMap<crate::NGramBinding, NGramKernels>,
     /// The bank entries of a routed layer whose experts are streamed, by
     /// its feed-forward's binding (either routed form) and its bank's.
@@ -351,6 +352,16 @@ pub enum MixingKernels {
 pub struct StreamsKernels {
     pub mixing: MixingKernels,
     pub repeat: NativeKernel<magnitude_kernels::repeat_rows::Entry>,
+}
+
+/// Fixed-F32 transition kernels for a looped hyper-connection core
+/// (`HyperConnectionLoop`, Looped Qwen3.8-Flash-Next): snapshot copy,
+/// gated-workspace entry, and per-layer cross-pass mixer.
+#[derive(Clone, Debug)]
+pub struct HcLoopKernels {
+    pub copy: NativeKernel<magnitude_kernels::conditioning_overlay::Entry>,
+    pub entry: NativeKernel<magnitude_kernels::hc_loop_entry::Entry>,
+    pub mixer: NativeKernel<magnitude_kernels::hc_loop_mixer::Entry>,
 }
 
 /// The distinct streams entries of a program, each prepared once for every

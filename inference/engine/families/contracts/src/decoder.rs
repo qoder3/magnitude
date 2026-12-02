@@ -54,10 +54,74 @@ pub enum ResidualForm {
     },
 }
 
+/// Pre-folded gated-workspace entry weights for one extra pass of a looped
+/// hyper-connection core (`hc_loop_entry`, Looped Qwen3.8-Flash-Next).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HcWorkspaceEntryWeights {
+    /// `[S*H]` F32.
+    pub norm_s: WeightDescriptor,
+    /// `[S*H]` F32.
+    pub norm_a: WeightDescriptor,
+    /// `[entry_rank, 2*S*H]` F32.
+    pub entry_a: WeightDescriptor,
+    /// `[S*H, entry_rank]` F32.
+    pub entry_b: WeightDescriptor,
+    /// `[S*H]` F32.
+    pub gs_eff: WeightDescriptor,
+    /// `[S*H]` F32.
+    pub gm_eff: WeightDescriptor,
+}
+
+/// Pre-folded per-layer cross-pass mixer weights for one step of an extra pass
+/// of a looped hyper-connection core (`hc_loop_mixer`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HcCrossPassMixerWeights {
+    /// `[S*H]` F32.
+    pub norm: WeightDescriptor,
+    /// `[mixer_rank, S*H]` F32.
+    pub mix_a: WeightDescriptor,
+    /// `[S*H, mixer_rank]` F32.
+    pub mix_b: WeightDescriptor,
+    /// `[S*H]` F32.
+    pub g_eff: WeightDescriptor,
+    /// `[S*H]` F32.
+    pub dk_eff: WeightDescriptor,
+}
+
+/// Looped hyper-connection core schedule and pre-folded transition weights
+/// (`num_passes >= 2` passes over physical layers `core_start..core_end`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HyperConnectionLoop {
+    pub core_start: u32,
+    pub core_end: u32,
+    pub num_passes: u32,
+    pub entry_rank: u64,
+    pub mixer_rank: u64,
+    pub norm_epsilon: f64,
+    /// One workspace entry per extra pass `p in 1..num_passes`.
+    pub entries: Vec<HcWorkspaceEntryWeights>,
+    /// Per extra pass `p in 1..num_passes`, one mixer per core step `0..(core_end - core_start)`.
+    pub mixers: Vec<Vec<HcCrossPassMixerWeights>>,
+}
+
+impl HyperConnectionLoop {
+    /// Number of extra unrolled logical blocks added beyond the physical layers.
+    pub fn extra_loop_blocks(&self) -> usize {
+        self.num_passes.saturating_sub(1) as usize
+            * self.core_end.saturating_sub(self.core_start) as usize
+    }
+
+    pub fn core_len(&self) -> usize {
+        self.core_end.saturating_sub(self.core_start) as usize
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperConnections {
     pub streams: u64,
     pub mixing: HyperConnectionMixing,
+    #[serde(default)]
+    pub loop_core: Option<HyperConnectionLoop>,
 }
 
 /// How every mix site of a decoder forms its coefficients. A site over the
@@ -1921,6 +1985,65 @@ impl Decoder {
                 if form.streams < 2 || invalid {
                     return Err(DefinitionError::new("invalid hyper-connection geometry"));
                 }
+                if let Some(loop_core) = &form.loop_core {
+                    let wide = checked_product(&[form.streams, self.hidden])?;
+                    let two_wide = checked_product(&[2, wide])?;
+                    if loop_core.core_start >= loop_core.core_end
+                        || loop_core.num_passes < 2
+                        || loop_core.entry_rank == 0
+                        || loop_core.mixer_rank == 0
+                        || positive_epsilon(loop_core.norm_epsilon).is_err()
+                    {
+                        return Err(DefinitionError::new("invalid hyper-connection loop geometry"));
+                    }
+                    let extra_passes = (loop_core.num_passes - 1) as usize;
+                    let core_len = loop_core.core_len();
+                    let min_blocks = loop_core.core_end as usize + extra_passes * core_len;
+                    if self.blocks.len() < min_blocks
+                        || loop_core.entries.len() != extra_passes
+                        || loop_core.mixers.len() != extra_passes
+                    {
+                        return Err(DefinitionError::new("invalid hyper-connection loop block layout"));
+                    }
+                    for entry in &loop_core.entries {
+                        expect_shape(&entry.norm_s, &[wide], "hc loop entry norm_s")?;
+                        expect_shape(&entry.norm_a, &[wide], "hc loop entry norm_a")?;
+                        expect_shape(
+                            &entry.entry_a,
+                            &[loop_core.entry_rank, two_wide],
+                            "hc loop entry a",
+                        )?;
+                        expect_shape(
+                            &entry.entry_b,
+                            &[wide, loop_core.entry_rank],
+                            "hc loop entry b",
+                        )?;
+                        expect_shape(&entry.gs_eff, &[wide], "hc loop entry gs_eff")?;
+                        expect_shape(&entry.gm_eff, &[wide], "hc loop entry gm_eff")?;
+                    }
+                    for pass_mixers in &loop_core.mixers {
+                        if pass_mixers.len() != core_len {
+                            return Err(DefinitionError::new(
+                                "hc loop mixers count differs from core length",
+                            ));
+                        }
+                        for mixer in pass_mixers {
+                            expect_shape(&mixer.norm, &[wide], "hc loop mixer norm")?;
+                            expect_shape(
+                                &mixer.mix_a,
+                                &[loop_core.mixer_rank, wide],
+                                "hc loop mixer a",
+                            )?;
+                            expect_shape(
+                                &mixer.mix_b,
+                                &[wide, loop_core.mixer_rank],
+                                "hc loop mixer b",
+                            )?;
+                            expect_shape(&mixer.g_eff, &[wide], "hc loop mixer g_eff")?;
+                            expect_shape(&mixer.dk_eff, &[wide], "hc loop mixer dk_eff")?;
+                        }
+                    }
+                }
             }
             ResidualForm::BlockAttention {
                 block_size,
@@ -2612,6 +2735,7 @@ fn hyper_connection_geometry(context: &Context) -> Option<(u64, u64)> {
         ResidualForm::HyperConnections(HyperConnections {
             streams,
             mixing: HyperConnectionMixing::LowRankGated { rank },
+            ..
         }) => Some((*streams, *rank)),
         _ => None,
     }

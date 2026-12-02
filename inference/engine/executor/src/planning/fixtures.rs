@@ -370,6 +370,7 @@ pub fn hyper_connection_fixture_definition() -> ModelDefinition {
     decoder.residual = ResidualForm::HyperConnections(HyperConnections {
         streams: STREAMS,
         mixing: HyperConnectionMixing::LowRankGated { rank: RANK },
+        loop_core: None,
     });
     // A dense feed-forward has no streams form: the block is its mixer.
     let sublayers = &mut decoder.blocks[0].sublayers;
@@ -505,6 +506,7 @@ pub fn sinkhorn_fixture_definition_over(
     decoder.residual = ResidualForm::HyperConnections(HyperConnections {
         streams,
         mixing: HyperConnectionMixing::Sinkhorn { iterations: 20, epsilon: 1e-6, norm_epsilon: 1e-6, input },
+        loop_core: None,
     });
     let rms = |name: &str| RmsNorm { weight: descriptor(name, &[hidden]), epsilon: 1e-6 };
     let mixes = (2 + streams) * streams;

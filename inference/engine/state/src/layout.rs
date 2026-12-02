@@ -1332,6 +1332,7 @@ mod tests {
             magnitude_family_contracts::HyperConnections {
                 streams: 4,
                 mixing: magnitude_family_contracts::HyperConnectionMixing::LowRankGated { rank: 2 },
+                loop_core: None,
             },
         );
         let layout = ModelStateLayout::derive(&decoder, &[], KvCodec::Dense, 2).unwrap();

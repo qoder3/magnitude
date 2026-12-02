@@ -104,6 +104,9 @@ pub struct PreparedTargetGraphs {
     /// Prepared `ResidualForm::BlockAttention` executor when the target uses
     /// Block Attention Residuals (Inkling 2); `None` for standard sealed graphs.
     pub(super) block_attn_res: Option<Arc<super::block_attn_res::PreparedBlockAttnRes>>,
+    /// Sealed transition graphs for a looped hyper-connection core
+    /// (`HyperConnections::loop_core`).
+    pub(crate) hc_loop: Option<super::hc_loop::PreparedHcLoop>,
 }
 
 /// Sealing cost of a graph set: shape classes, graphs actually sealed after
@@ -1227,6 +1230,7 @@ impl PreparedTargetGraphs {
                 picked: super::PickedBuffers::default(),
                 max_segments: 0,
                 region_rows: max_rows,
+                hc_loop_width: None,
             };
             let served = (0..geometry.blocks.len())
                 .map(|index| BlockServed {
@@ -1339,6 +1343,7 @@ impl PreparedTargetGraphs {
                 passes,
                 seal,
                 block_attn_res: Some(Arc::new(prepared_bar)),
+                hc_loop: None,
             });
         }
         let certificate =
@@ -1396,6 +1401,10 @@ impl PreparedTargetGraphs {
             certificate.per_layer.as_ref(),
         )?;
         let mut per_layer_entries = BTreeMap::new();
+        let hc_loop_spec = super::hc_loop::HcLoopSpec::of(geometry);
+        let mut hc_loop_copy = BTreeMap::new();
+        let mut hc_loop_entry = BTreeMap::new();
+        let mut hc_loop_mixer = BTreeMap::new();
         let mut plans = Vec::new();
         let mut max_output_bytes = 0u64;
         let trace = std::env::var_os("MAGNITUDE_V4_TRACE_GRAPH_SEAL").is_some();
@@ -1439,6 +1448,35 @@ impl PreparedTargetGraphs {
                 max_output_bytes = max_output_bytes.max(entry.plan.output_bytes());
                 plans.push(entry.plan.clone());
                 per_layer_entries.insert(rows, entry);
+            }
+            if let (Some(spec), Some(layouts), Some(kernels)) = (
+                hc_loop_spec,
+                certificate.hc_loop.as_ref(),
+                handles.hc_loop.as_ref(),
+            ) {
+                let (copy, entry, mixer) = super::hc_loop::PreparedHcLoop::prepare_row(
+                    device, kernels, spec, layouts, rows, submission,
+                )?;
+                sealed_graphs += 3;
+                held.seal(&copy.plan, &layouts.copy, || {
+                    format!("hc loop copy graph of row class {rows}")
+                })?;
+                held.seal(&entry.plan, &layouts.entry, || {
+                    format!("hc loop entry graph of row class {rows}")
+                })?;
+                held.seal(&mixer.plan, &layouts.mixer, || {
+                    format!("hc loop mixer graph of row class {rows}")
+                })?;
+                max_output_bytes = max_output_bytes
+                    .max(copy.plan.output_bytes())
+                    .max(entry.plan.output_bytes())
+                    .max(mixer.plan.output_bytes());
+                plans.push(copy.plan.clone());
+                plans.push(entry.plan.clone());
+                plans.push(mixer.plan.clone());
+                hc_loop_copy.insert(rows, copy);
+                hc_loop_entry.insert(rows, entry);
+                hc_loop_mixer.insert(rows, mixer);
             }
         }
         // A block's plan of one class is sealed from the model's plan and
@@ -1725,18 +1763,37 @@ impl PreparedTargetGraphs {
                 runs.chain(passes)
             }),
         );
+        let hc_loop = hc_loop_spec.map(|spec| super::hc_loop::PreparedHcLoop {
+            spec,
+            copy: hc_loop_copy,
+            entry: hc_loop_entry,
+            mixer: hc_loop_mixer,
+        });
         let launches = launch_classes
             .iter()
             .map(|&class| {
                 let rows = class.0;
-                [EntryTokens::Uploaded, EntryTokens::Selected]
+                let mut row_plans: Vec<_> = [EntryTokens::Uploaded, EntryTokens::Selected]
                     .iter()
                     .filter_map(|&source| entries.get(&(rows, source)))
                     .map(|entry| &entry.plan)
                     .chain(per_layer_entries.get(&rows).map(|entry| &entry.plan))
                     .chain(launch_runs.of_class(class, passes, windows).copied())
                     .cloned()
-                    .collect::<Vec<_>>()
+                    .collect();
+                if let Some(hc) = &hc_loop {
+                    let (copy_runs, entry_runs, mixer_runs) = hc.spec.runs_per_launch();
+                    if let Some(copy) = hc.copy.get(&rows) {
+                        row_plans.extend(std::iter::repeat_n(copy.plan.clone(), copy_runs as usize));
+                    }
+                    if let Some(entry) = hc.entry.get(&rows) {
+                        row_plans.extend(std::iter::repeat_n(entry.plan.clone(), entry_runs as usize));
+                    }
+                    if let Some(mixer) = hc.mixer.get(&rows) {
+                        row_plans.extend(std::iter::repeat_n(mixer.plan.clone(), mixer_runs as usize));
+                    }
+                }
+                row_plans
             })
             .collect::<Vec<_>>();
         // What a chain of each length beyond one launch further runs of
@@ -1840,6 +1897,7 @@ impl PreparedTargetGraphs {
             passes,
             seal,
             block_attn_res: None,
+            hc_loop,
         })
     }
 
@@ -2056,6 +2114,7 @@ impl PreparedTargetGraphs {
                 notice,
                 bank: resident.bank.clone(),
                 block_attn_res: Some(Arc::new(bound_bar)),
+                hc_loop: None,
             });
         }
         // Only a load whose blocks stream their experts holds graphs of bank
@@ -2200,6 +2259,11 @@ impl PreparedTargetGraphs {
             .notice_rows
             .map(|rows| SelectionNotice::new(charges, rows))
             .transpose()?;
+        let hc_loop = self
+            .hc_loop
+            .as_ref()
+            .map(|prepared| prepared.bind(charges, resident))
+            .transpose()?;
         let graphs = BoundTargetGraphs {
             prepared: self.clone(),
             entry_bound,
@@ -2214,6 +2278,7 @@ impl PreparedTargetGraphs {
             notice,
             bank: resident.bank.clone(),
             block_attn_res: None,
+            hc_loop,
         };
         // A binding that holds another heap than the plan counted is a
         // defect of the plan's accounting, which refuses the load.

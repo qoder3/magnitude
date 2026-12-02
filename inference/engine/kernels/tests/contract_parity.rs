@@ -834,6 +834,8 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         stream_collapse,
         stream_join,
         repeat_rows,
+        hc_loop_entry,
+        hc_loop_mixer,
         gathered_bucket,
         gathered_row,
         embedding_rows,

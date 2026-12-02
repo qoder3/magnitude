@@ -68,6 +68,16 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         &[BackendName::Cuda],
         "unified device-classified 3-tier decode staging (4 CTAs x 256 threads) and on-device self-gate",
     ),
+    (
+        "hc_loop_entry",
+        &[BackendName::Cpu, BackendName::Metal],
+        "pre-folded gated-workspace entry transition for looped hyper-connection cores (Metal and CPU)",
+    ),
+    (
+        "hc_loop_mixer",
+        &[BackendName::Cpu, BackendName::Metal],
+        "pre-folded per-layer cross-pass mixer for looped hyper-connection cores (Metal and CPU)",
+    ),
 ];
 
 /// Expert streaming's entries (routed.seismic's streaming section), on the

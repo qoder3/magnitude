@@ -61,7 +61,7 @@ use magnitude_kernels::{
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
     draft_convolve_input,
     draft_convolve_residual, draft_gated_rows, draft_select_chain, draft_top_k, feature_copy,
-    feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
+    feature_rows, hc_loop_entry, hc_loop_mixer, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
     ngram_inject, ngram_rows, pool_rows, rows_topk, unit_reads,
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
@@ -1379,6 +1379,19 @@ impl<'a> Preparation<'a> {
         let mut streams = std::mem::take(&mut self.target.streams);
         self.streams(&mut streams, &sites, &sinkhorn)?;
         self.target.streams = streams;
+        if matches!(
+            &self.tuning.model().definition.decoder.residual,
+            magnitude_family_contracts::ResidualForm::HyperConnections(hc) if hc.loop_core.is_some()
+        ) && self.target.hc_loop.is_none()
+        {
+            let spec = &mut self.spec;
+            let copy = fixed!(spec, conditioning_overlay, "fixed");
+            let entry = fixed!(spec, hc_loop_entry, "fixed");
+            let mixer = fixed!(spec, hc_loop_mixer, "fixed");
+            if let (Some(copy), Some(entry), Some(mixer)) = (copy, entry, mixer) {
+                self.target.hc_loop = Some(super::HcLoopKernels { copy, entry, mixer });
+            }
+        }
         let b = target.readout();
         let bindings = format!("{b:?}");
         let features = self.target_features(&bindings, b.norm, b.activation)?;

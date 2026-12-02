@@ -17,14 +17,15 @@ use magnitude_artifacts::{
 };
 use magnitude_family_common::{Metadata, Tensors};
 use magnitude_family_contracts::{
-    ActivationDType, Block, Decoder, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId,
-    ExitSite, GateFunction, HeadComponent, HeadNorm, HeadWeights, HistoryReads,
-    HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights,
-    HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, Pool,
-    PoolNorm, PooledRows, RowRounding, Selection,
-    LowRankGatedSite, InputSemantics, ModelDefinition, NGramConvolution, NGramGate, NGramHash,
-    NGramInput, NGramMedia,
-    Operator, OutputForm, ResidualForm, Sublayer, WeightDescriptor,
+    ActivationDType, Block, Decoder, EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExitSite,
+    FamilyId, GateFunction, GateProjection, GatedDelta, HcCrossPassMixerWeights,
+    HcWorkspaceEntryWeights, HeadComponent, HeadNorm, HeadWeights, HistoryReads,
+    HyperConnectionExit, HyperConnectionInput, HyperConnectionLoop, HyperConnectionMixing,
+    HyperConnectionWeights, HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery,
+    InputNorm, InputSemantics, LowRankGatedSite, ModelDefinition, NGramConvolution, NGramGate,
+    NGramHash, NGramInput, NGramMedia, Operator, OutputForm, Pool, PoolNorm, PooledRows,
+    RecurrentDecay, RecurrentGate, RecurrentHeadMapping, ResidualForm, RowRounding, Selection,
+    Sublayer, WeightDescriptor,
 };
 use magnitude_family_qwen::{
     Geometry, MixerKind, Weight, describe_projector, mixer_kinds, prediction_blocks, product,
@@ -247,6 +248,74 @@ impl Extensions {
     }
 }
 
+fn bind_prefixed(
+    tensors: &mut Tensors,
+    primary: &str,
+    fallback: Option<&str>,
+    name: &str,
+    shape: &[u64],
+) -> Result<WeightDescriptor, Error> {
+    let candidate = format!("{primary}{name}");
+    if fallback.is_none() || tensors.contains(&candidate) {
+        Ok(tensors.bind(&candidate, shape)?)
+    } else {
+        Ok(tensors.bind(&format!("{}{name}", fallback.unwrap()), shape)?)
+    }
+}
+
+fn gated_delta_with_fallback(
+    geometry: &Geometry,
+    tensors: &mut Tensors,
+    primary: &str,
+    fallback: Option<&str>,
+    output_gate: GateFunction,
+) -> Result<GatedDelta, Error> {
+    let Some(fallback) = fallback else {
+        return geometry.gated_delta(tensors, primary, output_gate);
+    };
+    let (channels, inner, value_heads, hidden) = (
+        geometry.recurrent_channels,
+        geometry.recurrent_inner,
+        geometry.recurrent_value_heads,
+        geometry.hidden,
+    );
+    let conv_primary = format!("{primary}ssm_conv1d.weight");
+    let convolution = if tensors.contains(&conv_primary) {
+        tensors.bind_conv1d(&conv_primary, channels, geometry.convolution_width)?
+    } else {
+        tensors.bind_conv1d(
+            &format!("{fallback}ssm_conv1d.weight"),
+            channels,
+            geometry.convolution_width,
+        )?
+    };
+    let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+        bind_prefixed(tensors, primary, Some(fallback), name, shape)
+    };
+    Ok(GatedDelta {
+        convolution_width: geometry.convolution_width,
+        key_heads: geometry.recurrent_key_heads,
+        value_heads,
+        width: geometry.recurrent_width,
+        head_mapping: RecurrentHeadMapping::Tiled,
+        query_key_value: weight("attn_qkv.weight", &[channels, hidden])?,
+        convolution,
+        beta: weight("ssm_beta.weight", &[value_heads, hidden])?,
+        decay: RecurrentDecay::PerHead {
+            alpha: weight("ssm_alpha.weight", &[value_heads, hidden])?,
+            time_bias: weight("ssm_dt.bias", &[value_heads])?,
+            decay: weight("ssm_a", &[value_heads])?,
+        },
+        key_norm_epsilon: geometry.epsilon * geometry.recurrent_width as f64,
+        norm: geometry.rms(weight("ssm_norm.weight", &[geometry.recurrent_width])?),
+        output_gate: RecurrentGate {
+            projection: GateProjection::Full(weight("attn_gate.weight", &[inner, hidden])?),
+            function: output_gate,
+        },
+        output: weight("ssm_out.weight", &[hidden, inner])?,
+    })
+}
+
 /// One decoder layer: the mixer and the routed feed-forward, each between
 /// its own mix site and scatter.
 fn block(
@@ -254,6 +323,7 @@ fn block(
     extensions: &Extensions,
     tensors: &mut Tensors,
     prefix: &str,
+    fallback: Option<&str>,
     layer: u64,
     kind: MixerKind,
 ) -> Result<Block, Error> {
@@ -261,19 +331,23 @@ fn block(
     let mixer = match kind {
         MixerKind::Attention => {
             let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
-                Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+                bind_prefixed(tensors, prefix, fallback, name, shape)
             };
             let mut attention = geometry.attention(&mut weight)?;
             attention.history[0].reads =
                 extensions.reads(geometry, &mut weight, extensions.blocks[layer as usize])?;
             Operator::Attention(Box::new(attention))
         }
-        MixerKind::Recurrent => Operator::GatedDelta(Box::new(
-            geometry.gated_delta(tensors, prefix, GateFunction::Sigmoid)?,
-        )),
+        MixerKind::Recurrent => Operator::GatedDelta(Box::new(gated_delta_with_fallback(
+            geometry,
+            tensors,
+            prefix,
+            fallback,
+            GateFunction::Sigmoid,
+        )?)),
     };
     let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
-        Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        bind_prefixed(tensors, prefix, fallback, name, shape)
     };
     sublayers.push(Sublayer {
         input: mix_input(extensions.site(geometry, &mut weight, "hc_attn", true)?),
@@ -326,21 +400,106 @@ pub fn inspect_components(
         "output_hc",
         false,
     )?;
-    let mut blocks = layers
-        .iter()
-        .enumerate()
-        .map(|(layer, kind)| {
+    m.ignore("loop.overlay");
+    let loop_passes = m.optional_integer("loop.num_passes")?;
+    let (mut blocks, loop_core) = if let Some(num_passes) = loop_passes.filter(|&p| p >= 2) {
+        let core_start = m.integer("loop.core_start")?;
+        let core_end = m.integer("loop.core_end")?;
+        let entry_rank = m.integer("loop.entry_rank")?;
+        let mixer_rank = m.integer("loop.mixer_rank")?;
+        let norm_epsilon = m.positive_number("loop.norm_eps")?;
+        if core_start >= core_end || core_end > layer_count {
+            return Err(invalid("qwen4exp loop core range exceeds physical layers"));
+        }
+        if extensions.ngram.layer >= core_start {
+            return Err(invalid("qwen4exp n-gram layer must lie in the prelude before core_start"));
+        }
+        let core_len = (core_end - core_start) as usize;
+        let total_blocks = layer_count as usize + (num_passes as usize - 1) * core_len;
+        let mut blocks = Vec::with_capacity(total_blocks);
+        // Prelude + core pass 0: physical layers 0..core_end
+        for (layer, &kind) in layers[..core_end as usize].iter().enumerate() {
             let p = format!("blk.{layer}.");
-            block(
-                &geometry,
-                &extensions,
-                &mut tensors,
-                &p,
-                layer as u64,
-                *kind,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            blocks.push(block(&geometry, &extensions, &mut tensors, &p, None, layer as u64, kind)?);
+        }
+        // Extra core passes p in 1..num_passes
+        let wide = extensions.wide(hidden)?;
+        let two_wide = product(&[2, wide])?;
+        let mut entries = Vec::with_capacity(num_passes as usize - 1);
+        let mut mixers = Vec::with_capacity(num_passes as usize - 1);
+        for pass in 1..num_passes {
+            let ep = format!("loop.p{pass}.entry.");
+            entries.push(HcWorkspaceEntryWeights {
+                norm_s: tensors.bind(&format!("{ep}norm_s.weight"), &[wide])?,
+                norm_a: tensors.bind(&format!("{ep}norm_a.weight"), &[wide])?,
+                entry_a: tensors.bind(&format!("{ep}entry_a.weight"), &[entry_rank, two_wide])?,
+                entry_b: tensors.bind(&format!("{ep}entry_b.weight"), &[wide, entry_rank])?,
+                gs_eff: tensors.bind(&format!("{ep}gs_eff"), &[wide])?,
+                gm_eff: tensors.bind(&format!("{ep}gm_eff"), &[wide])?,
+            });
+            let mut pass_mixers = Vec::with_capacity(core_len);
+            for step in 0..core_len {
+                let mp = format!("loop.p{pass}.step.{step}.mixer.");
+                pass_mixers.push(HcCrossPassMixerWeights {
+                    norm: tensors.bind(&format!("{mp}norm.weight"), &[wide])?,
+                    mix_a: tensors.bind(&format!("{mp}mix_a.weight"), &[mixer_rank, wide])?,
+                    mix_b: tensors.bind(&format!("{mp}mix_b.weight"), &[wide, mixer_rank])?,
+                    g_eff: tensors.bind(&format!("{mp}g_eff"), &[wide])?,
+                    dk_eff: tensors.bind(&format!("{mp}dk_eff"), &[wide])?,
+                });
+                let phys = core_start as usize + step;
+                let primary = format!("loop.p{pass}.blk.{phys}.");
+                let fallback = format!("blk.{phys}.");
+                blocks.push(block(
+                    &geometry,
+                    &extensions,
+                    &mut tensors,
+                    &primary,
+                    Some(&fallback),
+                    phys as u64,
+                    layers[phys],
+                )?);
+            }
+            mixers.push(pass_mixers);
+        }
+        // Coda + tail: physical layers core_end..layer_count
+        for (offset, &kind) in layers[core_end as usize..].iter().enumerate() {
+            let phys = core_end as usize + offset;
+            let p = format!("blk.{phys}.");
+            blocks.push(block(&geometry, &extensions, &mut tensors, &p, None, phys as u64, kind)?);
+        }
+        (
+            blocks,
+            Some(HyperConnectionLoop {
+                core_start: u32::try_from(core_start).map_err(|_| invalid("core_start exceeds u32"))?,
+                core_end: u32::try_from(core_end).map_err(|_| invalid("core_end exceeds u32"))?,
+                num_passes: u32::try_from(num_passes).map_err(|_| invalid("num_passes exceeds u32"))?,
+                entry_rank,
+                mixer_rank,
+                norm_epsilon,
+                entries,
+                mixers,
+            }),
+        )
+    } else {
+        let blocks = layers
+            .iter()
+            .enumerate()
+            .map(|(layer, kind)| {
+                let p = format!("blk.{layer}.");
+                block(
+                    &geometry,
+                    &extensions,
+                    &mut tensors,
+                    &p,
+                    None,
+                    layer as u64,
+                    *kind,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (blocks, None)
+    };
     // The n-gram input enters the streams between layers: the trailing
     // sublayer of the block before the layer the header names (its weights
     // keep that layer's names).
@@ -373,6 +532,7 @@ pub fn inspect_components(
                 mixing: HyperConnectionMixing::LowRankGated {
                     rank: extensions.rank,
                 },
+                loop_core,
             }),
             entry: EntryForm {
                 embedding,

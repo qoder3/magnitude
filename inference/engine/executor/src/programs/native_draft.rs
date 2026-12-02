@@ -6237,6 +6237,7 @@ mod composition_tests {
                 norm_epsilon: eps,
                 input: SinkhornInput::PreviousSite,
             },
+            loop_core: None,
         });
         let target_blocks = (0..2)
             .map(|i| make_block(&format!("blk.{i}."), true))

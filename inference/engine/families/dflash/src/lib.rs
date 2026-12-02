@@ -951,6 +951,7 @@ fn deepseek41_dspark_blocks(
             norm_epsilon: epsilon,
             input: SinkhornInput::PreviousSite,
         },
+        loop_core: None,
     });
     let window = m.integer("attention.sliding_window")?;
     let block_attention = match m.value("attention.causal") {

@@ -1161,10 +1161,16 @@ pub fn inspect_component_headers(
         header.directory.require_execution_byte_order()?;
         Ok((header.directory, (std::path::absolute(path)?, header.size)))
     };
+    let read_overlay = |path: &Path| -> Result<(Directory, (PathBuf, u64)), Error> {
+        let header = headers.header(path).or_else(|_| FileHeaders.header(path))?;
+        header.directory.require_execution_byte_order()?;
+        Ok((header.directory, (std::path::absolute(path)?, header.size)))
+    };
     let (directory, shards) = resolve_and_merge_shards(
         paths,
         read,
         |batch| seismic_threads::pool::par_for_results(batch, |shard| read(shard)),
+        read_overlay,
     )?;
     Ok((directory, shards.into_iter().map(|(file, _, _)| file).collect()))
 }
@@ -1191,6 +1197,142 @@ fn read_file_directory(source: &FileSource, require_payload: bool) -> Result<Dir
 const SPLIT_INDEX: &str = "split.no";
 const SPLIT_COUNT: &str = "split.count";
 const SPLIT_TENSORS: &str = "split.tensors.count";
+
+/// Environment variable naming an optional pre-folded `qwen4exp` looped-core
+/// overlay GGUF shard mounted transparently onto compatible `qwen4exp` target
+/// packages (leaving base weights untouched and switchable between `T=1` and
+/// `T=2`).
+pub const LOOP_OVERLAY_ENV: &str = "MAGNITUDE_QWEN4EXP_LOOP_OVERLAY";
+const LOOP_OVERLAY_KEY: &str = "qwen4exp.loop.overlay";
+
+fn is_loop_overlay(directory: &Directory) -> bool {
+    matches!(
+        directory.value(LOOP_OVERLAY_KEY),
+        Some(Value::Scalar(Scalar::Bool(true)))
+    )
+}
+
+fn is_qwen4exp_target(directory: &Directory) -> bool {
+    directory
+        .value("general.architecture")
+        .and_then(Value::string)
+        == Some("qwen4exp")
+        && !matches!(
+            directory.value("qwen4exp.nextn_shared_target_tensors"),
+            Some(Value::Scalar(Scalar::Bool(true)))
+        )
+        && directory.tensor("token_embd.weight").is_some()
+}
+
+fn overlay_matches_target(base: &Directory, overlay: &Directory) -> bool {
+    let Some(hidden) = base
+        .value("qwen4exp.embedding_length")
+        .and_then(Value::unsigned)
+    else {
+        return false;
+    };
+    let Some(streams) = base
+        .value("qwen4exp.hyper_connection.count")
+        .and_then(Value::unsigned)
+    else {
+        return false;
+    };
+    let Some(wide) = hidden.checked_mul(streams) else {
+        return false;
+    };
+    if let Some(norm_s) = overlay
+        .tensor("loop.p1.entry.norm_s.weight")
+        .or_else(|| overlay.tensor("loop.p1.entry.norm_s"))
+    {
+        if norm_s.shape != [wide] {
+            return false;
+        }
+    }
+    if let (Some(base_blocks), Some(core_end)) = (
+        base.value("qwen4exp.block_count").and_then(Value::unsigned),
+        overlay
+            .value("qwen4exp.loop.core_end")
+            .and_then(Value::unsigned),
+    ) {
+        if core_end > base_blocks {
+            return false;
+        }
+    }
+    true
+}
+
+fn configured_loop_overlay() -> Option<PathBuf> {
+    let raw = std::env::var_os(LOOP_OVERLAY_ENV)?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn merge_loop_overlay<T>(
+    base_dir: &mut Directory,
+    base_shards: &mut Vec<(T, u64, u64)>,
+    overlay_dir: Directory,
+    overlay_item: T,
+) -> Result<(), Error> {
+    if !is_loop_overlay(&overlay_dir) {
+        return Err(invalid("loop overlay GGUF missing qwen4exp.loop.overlay=true"));
+    }
+    if overlay_dir.byte_order != base_dir.byte_order {
+        return Err(SplitError::HeaderMismatch.into());
+    }
+    let mut base_end = 0u64;
+    for tensor in &base_dir.tensors {
+        base_end = base_end.max(
+            tensor
+                .offset
+                .checked_add(tensor.nbytes)
+                .ok_or(SplitError::OffsetOverflow)?,
+        );
+    }
+    let overlay_base = aligned(base_end, base_dir.alignment)?;
+    base_dir.data_offset = 0;
+
+    for entry in overlay_dir.metadata {
+        if !entry.name.starts_with("qwen4exp.loop.") {
+            continue;
+        }
+        if let Some(existing) = base_dir
+            .metadata
+            .iter_mut()
+            .find(|item| item.name == entry.name)
+        {
+            *existing = entry;
+        } else {
+            base_dir.metadata.push(entry);
+        }
+    }
+
+    let mut index_by_name: HashMap<String, usize> = base_dir
+        .tensors
+        .iter()
+        .enumerate()
+        .map(|(idx, tensor)| (tensor.name.clone(), idx))
+        .collect();
+    for tensor in overlay_dir.tensors {
+        let virtual_offset = overlay_base
+            .checked_add(tensor.offset)
+            .ok_or(SplitError::OffsetOverflow)?;
+        let updated = TensorDescriptor {
+            offset: virtual_offset,
+            ..tensor
+        };
+        if let Some(&idx) = index_by_name.get(&updated.name) {
+            base_dir.tensors[idx] = updated;
+        } else {
+            let idx = base_dir.tensors.len();
+            index_by_name.insert(updated.name.clone(), idx);
+            base_dir.tensors.push(updated);
+        }
+    }
+    base_shards.push((overlay_item, overlay_dir.data_offset, overlay_base));
+    Ok(())
+}
 
 /// Maximum shards admitted in a single split GGUF. Prevents a crafted
 /// `split.count` from triggering an unbounded `Vec<PathBuf>` allocation in
@@ -1292,23 +1434,63 @@ fn resolve_and_merge_shards<T>(
     paths: &[PathBuf],
     open_one: impl Fn(&Path) -> Result<(Directory, T), Error>,
     open_many: impl Fn(&[PathBuf]) -> Result<Vec<(Directory, T)>, Error>,
+    open_overlay: impl Fn(&Path) -> Result<(Directory, T), Error>,
 ) -> Result<(Directory, Vec<(T, u64, u64)>), Error> {
-    let loaded = match paths {
+    let (mut merged, mut shards, explicit_overlay) = match paths {
         [] => return Err(SplitError::Empty.into()),
         [single] => {
             let (first_dir, first_item) = open_one(single)?;
             let resolved = resolve_shard_paths(paths, &first_dir)?;
             if resolved.len() == 1 {
                 let data_offset = first_dir.data_offset;
-                return Ok((first_dir, vec![(first_item, data_offset, 0)]));
+                (first_dir, vec![(first_item, data_offset, 0)], None)
+            } else {
+                let mut all = Vec::with_capacity(resolved.len());
+                all.push((first_dir, first_item));
+                all.extend(open_many(&resolved[1..])?);
+                let (merged, shards) = merge_loaded_shards(all)?;
+                (merged, shards, None)
             }
-            let mut all = Vec::with_capacity(resolved.len());
-            all.push((first_dir, first_item));
-            all.extend(open_many(&resolved[1..])?);
-            all
         }
-        explicit => open_many(explicit)?,
+        explicit => {
+            let mut loaded = open_many(explicit)?;
+            let explicit_overlay = if loaded.len() >= 2
+                && loaded
+                    .last()
+                    .is_some_and(|(dir, _)| is_loop_overlay(dir))
+            {
+                loaded.pop()
+            } else {
+                None
+            };
+            let (merged, shards) = if loaded.len() == 1 {
+                let (first_dir, first_item) = loaded.into_iter().next().unwrap();
+                let data_offset = first_dir.data_offset;
+                (first_dir, vec![(first_item, data_offset, 0)])
+            } else {
+                merge_loaded_shards(loaded)?
+            };
+            (merged, shards, explicit_overlay)
+        }
     };
+
+    if let Some((overlay_dir, overlay_item)) = explicit_overlay {
+        merge_loop_overlay(&mut merged, &mut shards, overlay_dir, overlay_item)?;
+    } else if is_qwen4exp_target(&merged) {
+        if let Some(overlay_path) = configured_loop_overlay() {
+            let (overlay_dir, overlay_item) = open_overlay(&overlay_path)?;
+            if overlay_matches_target(&merged, &overlay_dir) {
+                merge_loop_overlay(&mut merged, &mut shards, overlay_dir, overlay_item)?;
+            }
+        }
+    }
+
+    Ok((merged, shards))
+}
+
+fn merge_loaded_shards<T>(
+    loaded: Vec<(Directory, T)>,
+) -> Result<(Directory, Vec<(T, u64, u64)>), Error> {
     let mut directories = Vec::with_capacity(loaded.len());
     let mut items = Vec::with_capacity(loaded.len());
     let mut data_offsets = Vec::with_capacity(loaded.len());
@@ -1611,6 +1793,7 @@ impl GgufArtifact {
             paths,
             open,
             |batch| batch.iter().map(|shard| open(shard)).collect(),
+            open,
         )?;
         let shards = resolved
             .into_iter()
@@ -1994,6 +2177,85 @@ mod tests {
         assert!(!curve.points.is_empty());
         assert!(!curve.lone.is_empty());
         assert!(!curve.ranges.is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_loop_overlay_merges_metadata_replaces_coda_and_appends_loop_tensors() {
+        let root = temporary_directory("loop-overlay");
+        let shard0 = write_shard(
+            &root.join("base-00001-of-00002.gguf"),
+            0,
+            2,
+            Some(2),
+            Some("base-qwen4exp"),
+            &[("blk.32.attn_q.weight", vec![2, 32], Encoding::Q8_0)],
+            0x11,
+        );
+        let shard1 = write_shard(
+            &root.join("base-00002-of-00002.gguf"),
+            1,
+            2,
+            None,
+            None,
+            &[("token_embd.weight", vec![2, 32], Encoding::F32)],
+            0x22,
+        );
+        let overlay_path = root.join("overlay.gguf");
+        let overlay_meta = vec![
+            StoredMetadata {
+                metadata: Metadata {
+                    name: LOOP_OVERLAY_KEY.into(),
+                    value: Value::Scalar(Scalar::Bool(true)),
+                },
+                stored: StoredType::Scalar(ValueType::Bool),
+            },
+            StoredMetadata {
+                metadata: Metadata {
+                    name: "qwen4exp.loop.num_passes".into(),
+                    value: Value::Scalar(Scalar::Unsigned(2)),
+                },
+                stored: StoredType::Scalar(ValueType::U32),
+            },
+        ];
+        let header = StoredHeader::new(
+            3,
+            overlay_meta,
+            [
+                ("blk.32.attn_q.weight".to_owned(), vec![2, 32], Encoding::Q8_0),
+                ("loop.p1.entry.gs_eff".to_owned(), vec![32], Encoding::F32),
+            ],
+        )
+        .unwrap();
+        let mut bytes = header.encode().unwrap();
+        let alignment = header.alignment().unwrap();
+        let data_offset = bytes.len() as u64;
+        for (idx, tensor) in header.tensors.iter().enumerate() {
+            let start = (data_offset + tensor.offset) as usize;
+            if bytes.len() < start {
+                bytes.resize(start, 0);
+            }
+            bytes.resize(start + tensor.nbytes as usize, if idx == 0 { 0x33 } else { 0x44 });
+        }
+        let end = aligned(bytes.len() as u64, alignment).unwrap() as usize;
+        bytes.resize(end, 0);
+        std::fs::write(&overlay_path, bytes).unwrap();
+
+        let paths = vec![shard0, shard1, overlay_path];
+        let artifact = GgufArtifact::open_shards(&paths).unwrap();
+        assert_eq!(artifact.sources().len(), 3);
+        assert_eq!(
+            artifact.directory().value("qwen4exp.loop.num_passes"),
+            Some(&Value::Scalar(Scalar::Unsigned(2)))
+        );
+        assert_eq!(artifact.tensor("blk.32.attn_q.weight").unwrap().read().unwrap(), vec![0x33; 68]);
+        assert_eq!(artifact.tensor("token_embd.weight").unwrap().read().unwrap(), vec![0x22; 256]);
+        assert_eq!(artifact.tensor("loop.p1.entry.gs_eff").unwrap().read().unwrap(), vec![0x44; 128]);
+
+        let (inspected, files) = inspect_component_headers(&paths, &FileHeaders).unwrap();
+        assert_eq!(inspected.tensors, artifact.directory().tensors);
+        assert_eq!(files.len(), 3);
 
         std::fs::remove_dir_all(root).unwrap();
     }
