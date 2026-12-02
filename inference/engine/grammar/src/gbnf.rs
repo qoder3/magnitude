@@ -5,7 +5,7 @@ use crate::GrammarError;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-const MAX_NODES: usize = 100_000;
+const MAX_NODES: usize = 1_000_000;
 pub(crate) const MAX_DEPTH: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,5 +319,22 @@ impl<'a> Parser<'a> {
             }
             _ => self.error("unknown character escape"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_large_mcp_toolset_gbnf_beyond_100k_nodes() {
+        // 40_000 rules each producing 3 AST nodes = 120_000+ nodes, representative
+        // of large multi-MCP agent tool schemas.
+        let mut src = String::from("root ::= r0\n");
+        for i in 0..40_000 {
+            src.push_str(&format!("r{i} ::= \"a\" \"b\"\n"));
+        }
+        let rules = parse(&src).expect("large MCP toolset GBNF should parse within 1M node budget");
+        assert_eq!(rules.len(), 40_001);
     }
 }
